@@ -1,0 +1,13 @@
+--- a/src/renderer.c
++++ b/src/renderer.c
+@@ -1184,6 +1184,10 @@
+         case PL_HOOK_SIG_COUNT:
+             pl_unreachable();
+         }
++
++        // RTX Video RGB hooks can replace SDR color metadata with HDR.
++        if (stage == PL_HOOK_RGB && res.output != PL_HOOK_SIG_NONE)
++            pass->image.color = res.color;
+ 
+         // a hook was performed successfully
+         ret = true;

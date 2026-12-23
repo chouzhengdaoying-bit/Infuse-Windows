@@ -1,0 +1,16 @@
+**/bin/
+**/obj/
+.vs/
+*.user
+artifacts/
+
+**/NativeTools/
+private/
+*.zip
+*.dll
+*.exe
+*.log
+*.dmp
+*.pfx
+.env
+service-keys*.json

@@ -1,0 +1,1406 @@
+--- a/filters/f_output_chain.c
++++ b/filters/f_output_chain.c
+@@ -44,7 +44,7 @@
+     struct mp_user_filter *input, *output, *convert_wrapper;
+     struct mp_autoconvert *convert;
+ 
+-    // Enhancement-layer pair filter wrapper (tail of post_filters). NULL when
++    // Enhancement-layer pair filter wrapper (tail of pre_filters). NULL when
+     // no EL is paired.
+     struct mp_user_filter *el_pair;
+     struct sh_stream *el_sh;
+@@ -389,6 +389,13 @@
+         vo_control(p->vo, VOCTRL_GET_DISPLAY_RES, res);
+ }
+ 
++static double get_playback_pts(struct mp_stream_info *i)
++{
++    struct chain *p = i->priv;
++    return p->public.get_playback_pts
++        ? p->public.get_playback_pts(p->public.playback_pts_ctx, &i->playback_clock_status, &i->playback_clock_speed) : MP_NOPTS_VALUE;
++}
++
+ void mp_output_chain_set_vo(struct mp_output_chain *c, struct vo *vo)
+ {
+     struct chain *p = c->f->priv;
+@@ -413,9 +420,9 @@
+         return;
+ 
+     if (p->el_pair) {
+-        for (int n = 0; n < p->num_post_filters; n++) {
+-            if (p->post_filters[n] == p->el_pair) {
+-                MP_TARRAY_REMOVE_AT(p->post_filters, p->num_post_filters, n);
++        for (int n = 0; n < p->num_pre_filters; n++) {
++            if (p->pre_filters[n] == p->el_pair) {
++                MP_TARRAY_REMOVE_AT(p->pre_filters, p->num_pre_filters, n);
+                 break;
+             }
+         }
+@@ -432,7 +439,7 @@
+             MP_WARN(p, "Failed to set up enhancement-layer pairing.\n");
+             talloc_free(u->wrapper);
+         } else {
+-            MP_TARRAY_APPEND(p, p->post_filters, p->num_post_filters, u);
++            MP_TARRAY_APPEND(p, p->pre_filters, p->num_pre_filters, u);
+             p->el_pair = u;
+             p->el_sh = el_sh;
+         }
+@@ -700,6 +707,7 @@
+ 
+     p->stream_info.priv = p;
+     p->stream_info.get_display_fps = get_display_fps;
++    p->stream_info.get_playback_pts = get_playback_pts;
+     p->stream_info.get_display_res = get_display_res;
+ 
+     p->f->stream_info = &p->stream_info;
+--- a/filters/f_output_chain.h
++++ b/filters/f_output_chain.h
+@@ -33,6 +33,8 @@
+     double container_fps;
+     void (*update_subtitles)(void *ctx, double pts);
+     void *update_subtitles_ctx;
++    double (*get_playback_pts)(void *ctx, int *status, double *speed);
++    void *playback_pts_ctx;
+ 
+     // --- for type==MP_OUTPUT_CHAIN_AUDIO
+     struct mp_aframe *input_aformat;
+--- a/filters/filter.h
++++ b/filters/filter.h
+@@ -402,6 +402,9 @@
+ 
+     double (*get_display_fps)(struct mp_stream_info *i);
+     void   (*get_display_res)(struct mp_stream_info *i, int *res);
++    double (*get_playback_pts)(struct mp_stream_info *i);
++    int playback_clock_status;
++    double playback_clock_speed;
+ 
+     struct mp_hwdec_devices *hwdec_devs;
+     struct osd_state *osd;
+--- a/filters/user_filters.c
++++ b/filters/user_filters.c
+@@ -106,6 +106,9 @@
+ #endif
+ #if (HAVE_GL && HAVE_EGL) || HAVE_VULKAN
+     &vf_gpu,
++#endif
++#if HAVE_WIN32_DESKTOP && HAVE_CUDA_HWACCEL && HAVE_D3D11
++    &vf_vfg,
+ #endif
+ };
+ 
+--- a/filters/user_filters.h
++++ b/filters/user_filters.h
+@@ -37,5 +37,6 @@
+ extern const struct mp_user_filter_entry vf_vavpp;
+ extern const struct mp_user_filter_entry vf_d3d11vpp;
+ extern const struct mp_user_filter_entry vf_amf_frc;
++extern const struct mp_user_filter_entry vf_vfg;
+ extern const struct mp_user_filter_entry vf_fingerprint;
+ extern const struct mp_user_filter_entry vf_gpu;
+--- a/meson.build
++++ b/meson.build
+@@ -1405,7 +1405,7 @@
+ endif
+ 
+ cuda_interop = get_option('cuda-interop').require(
+-    features['cuda-hwaccel'] and (features['gl'] or features['vulkan']),
++    features['cuda-hwaccel'] and (features['gl'] or features['vulkan'] or features['d3d11']),
+     error_message: 'cuda-hwaccel and either gl or vulkan were not found!',
+ )
+ features += {'cuda-interop': cuda_interop.allowed()}
+@@ -1414,6 +1414,9 @@
+ endif
+ if features['cuda-interop'] and features['vulkan']
+     sources += files('video/out/hwdec/hwdec_cuda_vk.c')
++endif
++if features['cuda-interop'] and features['d3d11']
++    sources += files('video/out/hwdec/hwdec_cuda_d3d11.c')
+ endif
+ 
+ android_media_ndk = get_option('android-media-ndk').require(
+@@ -1441,6 +1444,14 @@
+ if features['amf']
+     sources += files('video/filter/vf_amf.c')
+ endif
++
++if features['win32-desktop'] and features['cuda-hwaccel'] and features['d3d11']
++    sources += files('video/filter/vf_vfg.c')
++endif
++
++
++
++
+ 
+ if features['d3d-hwaccel'] and features['egl-angle']
+     sources += files('video/out/opengl/hwdec_d3d11egl.c')
+@@ -1957,3 +1968,4 @@
+          'wayland': features['wayland'],
+          'x11': features['x11']},
+          bool_yn: true)
++
+--- a/player/command.c
++++ b/player/command.c
+@@ -7824,6 +7824,7 @@
+                 {"rgba", 2},
+                 {"rgba64", 3}),
+                 OPTDEF_INT(0)},
++            {"maximum-dimension", OPT_INT(v.i), M_RANGE(0, 16384), OPTDEF_INT(0)},
+         },
+     },
+     { "loadfile", cmd_loadfile,
+--- a/player/screenshot.c
++++ b/player/screenshot.c
+@@ -343,7 +343,7 @@
+ }
+ 
+ static struct mp_image *screenshot_get(struct MPContext *mpctx, int mode,
+-                                       bool high_depth)
++                                       bool high_depth, int maximum_dimension)
+ {
+     struct mp_image *image = NULL;
+     const struct image_writer_opts *imgopts = mpctx->opts->screenshot_image_opts;
+@@ -361,6 +361,7 @@
+     bool osd = mode & MODE_OSD;
+     struct voctrl_screenshot ctrl = {
+         .scaled = scaled,
++        .maximum_dimension = maximum_dimension,
+         .subs = subs,
+         .osd = osd,
+         .high_bit_depth = high_depth && imgopts->high_bit_depth,
+@@ -474,9 +475,9 @@
+ 
+ // mode is the same as in screenshot_get()
+ static struct mp_image *screenshot_get_rgb(struct MPContext *mpctx, int mode,
+-                                           bool high_depth, enum mp_imgfmt format)
+-{
+-    struct mp_image *mpi = screenshot_get(mpctx, mode, high_depth);
++                                           bool high_depth, enum mp_imgfmt format, int maximum_dimension)
++{
++    struct mp_image *mpi = screenshot_get(mpctx, mode, high_depth, maximum_dimension);
+     if (!mpi)
+         return NULL;
+     struct mp_image *res = convert_image(mpi, format, mpctx->global,
+@@ -497,7 +498,7 @@
+     if (format)
+         opts.format = format;
+     bool high_depth = image_writer_high_depth(&opts);
+-    struct mp_image *image = screenshot_get(mpctx, mode, high_depth);
++    struct mp_image *image = screenshot_get(mpctx, mode, high_depth, 0);
+     if (!image) {
+         mp_cmd_msg(cmd, MSGL_ERR, "Taking screenshot failed.");
+         cmd->success = false;
+@@ -541,7 +542,7 @@
+     struct image_writer_opts *opts = mpctx->opts->screenshot_image_opts;
+     bool high_depth = image_writer_high_depth(opts);
+ 
+-    struct mp_image *image = screenshot_get(mpctx, mode, high_depth);
++    struct mp_image *image = screenshot_get(mpctx, mode, high_depth, 0);
+ 
+     if (image) {
+         char *filename = gen_fname(cmd, image_writer_file_ext(opts));
+@@ -573,7 +574,7 @@
+ 
+     bool high_depth = formats[idx] == IMGFMT_RGBA64;
+     struct mp_image *img = screenshot_get_rgb(mpctx, cmd->args[0].v.i,
+-                                              high_depth, formats[idx]);
++                                              high_depth, formats[idx], cmd->args[2].v.i);
+     if (!img) {
+         cmd->success = false;
+         return;
+--- a/player/video.c
++++ b/player/video.c
+@@ -227,6 +227,40 @@
+         update_subtitles(mpctx, pts);
+ }
+ 
++static double filter_playback_pts(void *ctx, int *status, double *speed)
++{
++    struct MPContext *mpctx = ctx;
++    *speed = mpctx->video_speed;
++    // hrseek_active describes the last seek mode and remains set after a
++    // seek completes. STATUS_PLAYING below is the live synchronization state.
++    *status=(mpctx->paused?1:0)|(mpctx->opts->untimed?2:0)|(!(mpctx->opts->frame_dropping&1)?4:0)|
++        (!mpctx->video_out||mpctx->video_out->opts->video_sync!=VS_DEFAULT?8:0)|
++        (!mpctx->ao||ao_untimed(mpctx->ao)?16:0)|
++        (mpctx->video_status!=STATUS_PLAYING?32:0)|(mpctx->audio_status!=STATUS_PLAYING?64:0)|
++        (mpctx->step_frames>0?256:0);
++    // With no audio output there is no audio clock. Use the VO frame's own
++    // monotonic presentation deadline, not its queued media PTS alone. This
++    // keeps overdue synthetic inference out of silent/video-only playback.
++    if (!mpctx->ao && !(*status & ~(16|64))) {
++        struct vo_frame *frame = vo_get_current_vo_frame(mpctx->video_out);
++        double pts = MP_NOPTS_VALUE;
++        if (frame && frame->current && !frame->still && !frame->display_synced &&
++            frame->current->pts != MP_NOPTS_VALUE && frame->pts > 0) {
++            double elapsed = (mp_time_ns() - frame->pts) * 1e-9;
++            if (isfinite(elapsed) && fabs(elapsed) < 2)
++                pts = frame->current->pts + elapsed * mpctx->video_speed;
++        }
++        talloc_free(frame);
++        *status = pts == MP_NOPTS_VALUE ? 128 : 512;
++        return pts;
++    }
++    if (*status)
++        return MP_NOPTS_VALUE;
++    double pts = playing_audio_pts(mpctx);
++    if(pts==MP_NOPTS_VALUE)*status=128;
++    return pts == MP_NOPTS_VALUE ? pts : pts + mpctx->opts->audio_delay;
++}
++
+ // (track=NULL creates a blank chain, used for lavfi-complex)
+ void reinit_video_chain_src(struct MPContext *mpctx, struct track *track)
+ {
+@@ -261,6 +295,8 @@
+     mp_output_chain_set_vo(vo_c->filter, vo_c->vo);
+     vo_c->filter->update_subtitles = filter_update_subtitles;
+     vo_c->filter->update_subtitles_ctx = mpctx;
++    vo_c->filter->get_playback_pts = filter_playback_pts;
++    vo_c->filter->playback_pts_ctx = mpctx;
+ 
+     if (track) {
+         vo_c->track = track;
+--- /dev/null
++++ b/video/filter/DoviTransform.h
+@@ -0,0 +1,20 @@
++/* GPU reconstruction uses libplacebo's published reshaping/PQ equations.
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ * This wire layout is shared by the C filter, C++ bridge and CUDA kernel.
++ * It contains values, never pointers into a decoder-owned RPU buffer. */
++#pragma once
++struct WfDoviComponent {
++    int count;
++    float pivots[9];
++    int method[8];
++    float poly[8][3];
++    int order[8];
++    float constant[8];
++    float mmr[8][3][7];
++};
++struct WfDoviTransform {
++    float offset[3], nonlinear[9], linear[9];
++    struct WfDoviComponent comp[3];
++    int nlq_active,el_width,el_height,el_ten;
++    float nlq_offset[3],nlq_slope[3],nlq_threshold[3];
++};
+--- /dev/null
++++ b/video/filter/vf_vfg.c
+@@ -0,0 +1,334 @@
++/* Winfuse VFX frame interpolation, GPL-2.0-or-later, matching mpv. */
++#include <windows.h>
++#include <libavutil/hwcontext.h>
++#include <ffnvcodec/dynlink_cuda.h>
++#include <libavutil/hwcontext_cuda.h>
++#include <libavutil/frame.h>
++#include "filters/filter_internal.h"
++#include "filters/user_filters.h"
++#include "video/mp_image.h"
++#include "common/tags.h"
++#include "DoviTransform.h"
++#include <math.h>
++#include "osdep/timer.h"
++struct opts { int multiplier,quality; bool truehdr,deadline; };
++struct bridge {
++    HMODULE dll;
++    void* (*create)(void*,int,int,int,int,int,int,int,char*,int);
++    int (*pair)(void*,void*,void*,int,void*,void*,int,char*,int);
++    int (*pair_v2)(void*,void*,void*,int,void*,void*,int,int,char*,int);
++    int (*run)(void*,int,void*,void*,int,char*,int);
++    int (*run_at)(void*,float,void*,void*,int,char*,int);
++    int (*normalize_dovi)(void*,void*,void*,int,const struct WfDoviTransform*,void*,void*,int,void*,void*,int,char*,int);
++    void (*destroy)(void*);
++    int (*truehdr)(void*,void*,void*,int,int,int,void*,void*,int,char*,int);
++};
++struct priv {
++    struct opts *opts;struct bridge api;void *session;
++    struct mp_image *previous,*current;
++    AVBufferRef *output_frames;
++    struct mp_image_params parameters;
++    void *device;
++    int next,clock_status,budget_synth,delivery_multiplier;
++    double inference_seconds,allocation_seconds;
++    int64_t last_budget_probe_ns;
++    uint64_t budget_retries;
++    uint64_t late_skipped,budget_skipped;
++    uint64_t generated,pairs,bypassed,dovi_frames,el_frames,hdr_frames;
++    bool failed,dovi,packed_current,prehdr;
++    char error[256];
++};
++static void reset(struct mp_filter *f) {
++    struct priv *p=f->priv;mp_image_unrefp(&p->previous);mp_image_unrefp(&p->current);p->next=0;p->packed_current=false;p->delivery_multiplier=p->opts->multiplier;
++    // A seek keeps the loaded model and pool, but starts a new scheduling
++    // interval. An old allocation/stall estimate must not suppress every
++    // subsequent phase before the filter can measure the recovered GPU.
++    p->inference_seconds=0;p->allocation_seconds=0;p->budget_synth=0;p->last_budget_probe_ns=mp_time_ns();
++}
++static void destroy(struct mp_filter *f) {
++    struct priv *p=f->priv;reset(f);
++    if(p->session)p->api.destroy(p->session);
++    av_buffer_unref(&p->output_frames);
++    // Keep the bridge/runtime module alive while VO-held CUDA frames drain.
++}
++static bool initialize(struct mp_filter *f,struct mp_image *image) {
++    struct priv *p=f->priv;
++    if(p->session){p->api.destroy(p->session);p->session=NULL;}
++    av_buffer_unref(&p->output_frames);p->failed=false;p->packed_current=false;p->error[0]=0;p->parameters=image->params;
++    p->inference_seconds=0;p->budget_synth=0;p->last_budget_probe_ns=mp_time_ns();
++    p->dovi=image->params.repr.sys==PL_COLOR_SYSTEM_DOLBYVISION;
++    p->prehdr=p->opts->truehdr&&image->params.hw_subfmt==IMGFMT_NV12&&!p->dovi&&!pl_color_space_is_hdr(&image->params.color);
++    if(p->prehdr&&!p->api.truehdr){snprintf(p->error,sizeof(p->error),"TrueHDR bridge unavailable");return false;}
++    if(image->imgfmt!=IMGFMT_CUDA||!image->hwctx||
++       (image->params.hw_subfmt!=IMGFMT_NV12&&image->params.hw_subfmt!=IMGFMT_P010)||
++       (p->dovi&&(!image->params.repr.dovi||image->params.hw_subfmt!=IMGFMT_P010))||
++       (image->dovi&&!p->dovi)) {
++        snprintf(p->error,sizeof(p->error),"VFG needs CUDA NV12/P010 and reconstructable Dolby Vision metadata");return false;
++    }
++    AVHWFramesContext *input=(void*)image->hwctx->data;
++    AVCUDADeviceContext *cuda=input->device_ctx->hwctx;
++    int matrix=p->prehdr||p->dovi||image->params.repr.sys==PL_COLOR_SYSTEM_BT_2020_NC?2:
++        image->params.repr.sys==PL_COLOR_SYSTEM_BT_601?0:1;
++    p->session=p->api.create(cuda->cuda_ctx,image->w,image->h,p->prehdr||image->params.hw_subfmt==IMGFMT_P010,
++        !p->prehdr&&!p->dovi&&image->params.repr.levels==PL_COLOR_LEVELS_FULL,matrix,p->opts->multiplier,p->opts->quality,p->error,sizeof(p->error));
++    if(!p->session)return false;
++    p->output_frames=av_hwframe_ctx_alloc(input->device_ref);
++    if(!p->output_frames)return false;
++    AVHWFramesContext *out=(void*)p->output_frames->data;
++    out->format=AV_PIX_FMT_CUDA;out->sw_format=p->prehdr?AV_PIX_FMT_P010:input->sw_format;out->width=input->width;out->height=input->height;
++    out->initial_pool_size=0;
++    if(av_hwframe_ctx_init(p->output_frames)<0){snprintf(p->error,sizeof(p->error),"VFG output pool initialization failed");return false;}
++    p->parameters=image->params;p->device=input->device_ref->data;
++    MP_INFO(f,"VFG ready: %dx%d, %s, %dx, mode=%d, GPU-only\n",image->w,image->h,image->params.hw_subfmt==IMGFMT_P010?"10-bit HDR-compatible":"8-bit",p->opts->multiplier,p->opts->quality);
++    return true;
++}
++static struct mp_image *normalize_hdr(struct mp_filter *f,struct mp_image *image) {
++    struct priv *p=f->priv;AVFrame *frame=av_frame_alloc();int status=frame?av_hwframe_get_buffer(p->output_frames,frame,0):-1;
++    if(status>=0){frame->width=image->w;frame->height=image->h;
++        int matrix=image->params.repr.sys==PL_COLOR_SYSTEM_BT_601?0:image->params.repr.sys==PL_COLOR_SYSTEM_BT_2020_NC?2:1;
++        status=p->api.truehdr(p->session,image->planes[0],image->planes[1],image->stride[0],image->params.repr.levels==PL_COLOR_LEVELS_FULL,matrix,
++            frame->data[0],frame->data[1],frame->linesize[0],p->error,sizeof(p->error));}
++    struct mp_image *out=status>=0?mp_image_from_av_frame(frame):NULL;av_frame_free(&frame);if(!out)return NULL;
++    mp_image_copy_attributes(out,image);out->params.hw_subfmt=IMGFMT_P010;
++    out->params.repr.sys=PL_COLOR_SYSTEM_BT_2020_NC;out->params.repr.levels=PL_COLOR_LEVELS_LIMITED;
++    out->params.repr.bits=(struct pl_bit_encoding){.sample_depth=16,.color_depth=10,.bit_shift=6};out->params.color=pl_color_space_hdr10;out->params.color.hdr.max_luma=1000;
++    out->params.sys_orig=out->params.repr.sys;out->params.primaries_orig=out->params.color.primaries;out->params.transfer_orig=out->params.color.transfer;
++    out->params.no_dovi=true;out->params.no_enhancement_layer=true;p->hdr_frames++;return out;
++}
++static bool transform_metadata(const struct pl_dovi_metadata *source,struct WfDoviTransform *out) {
++    if(!source)return false;
++    memset(out,0,sizeof(*out));
++    const float lms_to_rgb[3][3]={{3.06441879f,-2.16597676f,.10155818f},{-.65612108f,1.78554118f,-.12943749f},{.01736321f,-.04725154f,1.03004253f}};
++    memcpy(out->offset,source->nonlinear_offset,sizeof(out->offset));
++    memcpy(out->nonlinear,source->nonlinear.m,sizeof(out->nonlinear));
++    for(int c=0;c<3;c++)if(!isfinite(out->offset[c]))return false;
++    for(int i=0;i<9;i++)if(!isfinite(out->nonlinear[i]))return false;
++    for(int row=0;row<3;row++)for(int col=0;col<3;col++)for(int k=0;k<3;k++)out->linear[row*3+col]+=lms_to_rgb[row][k]*source->linear.m[k][col];
++    for(int i=0;i<9;i++)if(!isfinite(out->linear[i]))return false;
++#if PL_API_VER >= 366
++    out->nlq_active=source->nlq_active;
++    for(int c=0;c<3;c++) {
++        out->nlq_offset[c]=source->nlq[c].offset;out->nlq_slope[c]=source->nlq[c].deadzone_slope;out->nlq_threshold[c]=source->nlq[c].deadzone_threshold;
++        if(out->nlq_active&&(!isfinite(out->nlq_offset[c])||!isfinite(out->nlq_slope[c])||!isfinite(out->nlq_threshold[c])))return false;
++    }
++#endif
++    for(int c=0;c<3;c++) {
++        const struct pl_reshape_data *s=&source->comp[c];struct WfDoviComponent *d=&out->comp[c];
++        d->count=s->num_pivots;if(d->count!=0&&(d->count<2||d->count>9))return false;
++        memcpy(d->pivots,s->pivots,sizeof(d->pivots));memcpy(d->poly,s->poly_coeffs,sizeof(d->poly));
++        memcpy(d->constant,s->mmr_constant,sizeof(d->constant));memcpy(d->mmr,s->mmr_coeffs,sizeof(d->mmr));
++        for(int k=0;k<d->count-1;k++) {
++            d->method[k]=s->method[k];d->order[k]=s->mmr_order[k];
++            if(d->method[k]>1||(d->method[k]==1&&(d->order[k]<1||d->order[k]>3))||d->pivots[k]>d->pivots[k+1])return false;
++            if(!isfinite(d->pivots[k])||!isfinite(d->pivots[k+1])||d->pivots[k]<0||d->pivots[k+1]>1)return false;
++            if(d->method[k]==0){for(int j=0;j<3;j++)if(!isfinite(d->poly[k][j]))return false;}
++            else {if(!isfinite(d->constant[k]))return false;for(int o=0;o<d->order[k];o++)for(int j=0;j<7;j++)if(!isfinite(d->mmr[k][o][j]))return false;}
++        }
++    }
++    return true;
++}
++static struct mp_image *normalize_dovi(struct mp_filter *f,struct mp_image *image) {
++    struct priv *p=f->priv;struct WfDoviTransform data;
++    if(!transform_metadata(image->params.repr.dovi,&data)) {
++        snprintf(p->error,sizeof(p->error),"Invalid Dolby Vision reshaping metadata");return NULL;
++    }
++    struct mp_image *el=image->enhancement_layer;
++    if(data.nlq_active) {
++        if(!el||el->imgfmt!=IMGFMT_CUDA||!el->hwctx||(el->params.hw_subfmt!=IMGFMT_NV12&&el->params.hw_subfmt!=IMGFMT_P010)) {
++            snprintf(p->error,sizeof(p->error),"Dolby Vision FEL enhancement frame unavailable on GPU");return NULL;
++        }
++        AVHWFramesContext *frames=(void*)el->hwctx->data;AVHWDeviceContext *device=frames->device_ctx;AVCUDADeviceContext *cuda=device->hwctx;
++        AVHWFramesContext *base=(void*)image->hwctx->data;AVCUDADeviceContext *base_cuda=base->device_ctx->hwctx;
++        if(cuda->cuda_ctx!=base_cuda->cuda_ctx){snprintf(p->error,sizeof(p->error),"Dolby Vision enhancement CUDA context mismatch");return NULL;}
++        data.el_width=el->w;data.el_height=el->h;data.el_ten=el->params.hw_subfmt==IMGFMT_P010;
++    }
++    AVFrame *frame=av_frame_alloc();int status=frame?av_hwframe_get_buffer(p->output_frames,frame,0):-1;
++    if(status>=0){frame->width=image->w;frame->height=image->h;status=p->api.normalize_dovi(p->session,image->planes[0],image->planes[1],image->stride[0],&data,data.nlq_active?el->planes[0]:NULL,data.nlq_active?el->planes[1]:NULL,data.nlq_active?el->stride[0]:0,frame->data[0],frame->data[1],frame->linesize[0],p->error,sizeof(p->error));}
++    struct mp_image *out=status>=0?mp_image_from_av_frame(frame):NULL;av_frame_free(&frame);
++    if(!out)return NULL;
++    mp_image_copy_attributes(out,image);
++    out->pts=image->pts;out->dts=image->dts;out->pkt_duration=image->pkt_duration;
++    // The RPU has already been applied to these pixels. Retain per-frame HDR
++    // statistics for output mapping, but remove encoded-RPU side data to avoid
++    // a second reshape in gpu-next or after an AVFrame round trip.
++    av_buffer_unref(&out->dovi);out->params.repr.dovi=NULL;
++    out->params.repr.sys=PL_COLOR_SYSTEM_BT_2020_NC;out->params.repr.levels=PL_COLOR_LEVELS_LIMITED;
++    out->params.color.primaries=PL_COLOR_PRIM_BT_2020;out->params.color.transfer=PL_COLOR_TRC_PQ;
++    out->params.sys_orig=out->params.repr.sys;out->params.primaries_orig=out->params.color.primaries;out->params.transfer_orig=out->params.color.transfer;
++    out->params.no_dovi=true;out->params.no_enhancement_layer=true;
++    mp_image_unrefp(&out->enhancement_layer);
++    for(int i=out->num_ff_side_data-1;i>=0;i--)if(out->ff_side_data[i].type==AV_FRAME_DATA_DOVI_METADATA||out->ff_side_data[i].type==AV_FRAME_DATA_DOVI_RPU_BUFFER) {
++        av_buffer_unref(&out->ff_side_data[i].buf);memmove(&out->ff_side_data[i],&out->ff_side_data[i+1],(out->num_ff_side_data-i-1)*sizeof(out->ff_side_data[0]));out->num_ff_side_data--;
++    }
++    p->dovi_frames++;if(data.nlq_active)p->el_frames++;return out;
++}
++static void bypass(struct mp_filter *f) {
++    struct priv *p=f->priv;
++    if(!p->failed)MP_WARN(f,"VFG unavailable: %s; keeping original frames\n",p->error);
++    p->failed=true;
++}
++static void emit_original(struct mp_filter *f,struct mp_image *image,bool interpolated) {
++    struct priv *p=f->priv;
++    // Original and generated frames must describe the same delivered cadence.
++    // The requested target may be higher than the measured inference budget.
++    int multiplier=p->delivery_multiplier>0?p->delivery_multiplier:p->opts->multiplier;
++    if(interpolated){image->nominal_fps*=multiplier;image->pkt_duration/=multiplier;}
++    mp_pin_in_write(f->ppins[1],(struct mp_frame){MP_FRAME_VIDEO,image});
++}
++static void process(struct mp_filter *f) {
++    struct priv *p=f->priv;if(!mp_pin_in_needs_data(f->ppins[1]))return;
++    if(p->current) {
++        if(!p->failed&&p->next<p->opts->multiplier) {
++            double phase=(double)p->next/p->opts->multiplier;
++            int delivery_multiplier=p->opts->multiplier;
++            if(p->opts->deadline) {
++                struct mp_stream_info *info=mp_filter_find_stream_info(f);
++                double clock=info&&info->get_playback_pts?info->get_playback_pts(info):MP_NOPTS_VALUE;
++                p->clock_status=info&&info->get_playback_pts?info->playback_clock_status:256;
++                double rate=info&&info->playback_clock_speed>0?info->playback_clock_speed:1;
++                // Warm paused/starting playback with its sustainable cadence.
++                // Explicit frame stepping, untimed output and disabled frame
++                // dropping still preserve every requested intermediate frame.
++                double duration=(p->current->pts-p->previous->pts)/delivery_multiplier;
++                double pts=p->previous->pts+(p->current->pts-p->previous->pts)*phase;
++                if(clock!=MP_NOPTS_VALUE&&isfinite(clock)&&clock+p->inference_seconds*rate*.9>pts+duration) {
++                    p->next++;p->late_skipped++;mp_filter_internal_mark_progress(f);return;
++                }
++            }
++            int64_t allocation_started=mp_time_ns();
++            AVFrame *frame=av_frame_alloc();int status=frame?av_hwframe_get_buffer(p->output_frames,frame,0):-1;
++            if(status>=0){frame->width=p->current->w;frame->height=p->current->h;}
++            p->allocation_seconds=(mp_time_ns()-allocation_started)*1e-9;
++            // The pool can lazily allocate a CUDA surface once at startup or
++            // after a seek. Charging that one-off driver allocation to every
++            // future synthesis can produce a zero budget forever: no run is
++            // then allowed to replace the poisoned inference estimate.
++            int64_t started=mp_time_ns();
++            if(status>=0)status=p->api.run(p->session,p->next,frame->data[0],frame->data[1],frame->linesize[0],p->error,sizeof(p->error));
++            if(status>=0){int64_t finished=mp_time_ns();double measured=(finished-started)*1e-9;p->inference_seconds=p->inference_seconds>0?p->inference_seconds*.8+measured*.2:measured;p->last_budget_probe_ns=finished;}
++            struct mp_image *output=status>=0?mp_image_from_av_frame(frame):NULL;av_frame_free(&frame);
++            if(output) {
++                mp_image_copy_attributes(output,p->current);output->pts=p->previous->pts+(p->current->pts-p->previous->pts)*phase;
++                if(p->dovi) {
++                    struct pl_hdr_metadata *hdr=&output->params.color.hdr;
++                    const struct pl_hdr_metadata *before=&p->previous->params.color.hdr;
++                    float t=(float)phase;
++                    hdr->max_luma=fmaxf(hdr->max_luma,before->max_luma);hdr->max_pq_y=fmaxf(hdr->max_pq_y,before->max_pq_y);
++                    hdr->avg_pq_y=before->avg_pq_y+(hdr->avg_pq_y-before->avg_pq_y)*t;
++                    hdr->scene_avg=before->scene_avg+(hdr->scene_avg-before->scene_avg)*t;
++                    for(int c=0;c<3;c++)hdr->scene_max[c]=fmaxf(hdr->scene_max[c],before->scene_max[c]);
++                }
++                output->nominal_fps*=delivery_multiplier;output->pkt_duration=(p->current->pts-p->previous->pts)/delivery_multiplier;
++                p->next++;p->generated++;mp_pin_in_write(f->ppins[1],(struct mp_frame){MP_FRAME_VIDEO,output});return;
++            }
++            if(!p->error[0])snprintf(p->error,sizeof(p->error),"VFG generated frame allocation failed");
++            bypass(f);
++        }
++        mp_image_unrefp(&p->previous);p->previous=mp_image_new_ref(p->current);
++        struct mp_image *out=p->current;p->current=NULL;emit_original(f,out,!p->failed);return;
++    }
++    struct mp_frame frame=mp_pin_out_read(f->ppins[0]);if(frame.type==MP_FRAME_NONE)return;
++    if(frame.type!=MP_FRAME_VIDEO){reset(f);mp_pin_in_write(f->ppins[1],frame);return;}
++    struct mp_image *image=frame.data;
++    bool changed=!p->previous||!mp_image_params_static_equal(&p->parameters,&image->params);
++    if(changed) {
++        p->packed_current=false;
++        bool needs_init=!p->previous||!mp_image_params_static_equal(&p->parameters,&image->params);
++        // Seeking reset reuses matching model dimensions through the existing pool.
++        if(!p->previous&&p->output_frames&&image->hwctx){AVHWFramesContext *input=(void*)image->hwctx->data;needs_init=!mp_image_params_static_equal(&p->parameters,&image->params)||p->device!=input->device_ref->data;}
++        mp_image_unrefp(&p->previous);
++        if(needs_init&&!initialize(f,image))bypass(f);
++        if(p->prehdr&&!p->failed){struct mp_image *normalized=normalize_hdr(f,image);if(normalized){talloc_free(image);image=normalized;}else bypass(f);}
++        if(p->dovi&&!p->failed){struct mp_image *normalized=normalize_dovi(f,image);if(normalized){talloc_free(image);image=normalized;}else bypass(f);}
++        p->previous=mp_image_new_ref(image);emit_original(f,image,!p->failed&&p->session);return;
++    }
++    if(p->prehdr&&!p->failed){struct mp_image *normalized=normalize_hdr(f,image);if(normalized){talloc_free(image);image=normalized;}else bypass(f);}
++    if(p->dovi&&!p->failed){struct mp_image *normalized=normalize_dovi(f,image);if(normalized){talloc_free(image);image=normalized;}else bypass(f);}
++    if(p->opts->multiplier==1){mp_image_unrefp(&p->previous);p->previous=mp_image_new_ref(image);emit_original(f,image,false);return;}
++    double delta=image->pts-p->previous->pts;
++    double nominal=image->nominal_fps>0?1/image->nominal_fps:0;
++    if(p->failed||!isfinite(delta)||delta<=0||delta>.5||(nominal>0&&delta<nominal*.1)||image->pts==MP_NOPTS_VALUE||p->previous->pts==MP_NOPTS_VALUE) {
++        p->packed_current=false;
++        p->bypassed++;mp_image_unrefp(&p->previous);p->previous=mp_image_new_ref(image);emit_original(f,image,false);return;
++    }
++    p->current=image;p->next=1;p->pairs++;p->delivery_multiplier=p->opts->multiplier;
++    struct mp_stream_info *info=mp_filter_find_stream_info(f);
++    if(info&&info->get_playback_pts)info->get_playback_pts(info);
++    double rate=info&&info->playback_clock_speed>0?info->playback_clock_speed:1;
++    double cost=p->inference_seconds>0?p->inference_seconds:(p->opts->quality==2?.015:.003);
++    int desired=(int)floor(delta/rate*.95/cost);
++    // A transient GPU/driver stall can poison the inference EMA as well as an
++    // allocation. A zero budget then runs no inference, so it cannot learn that
++    // contention has ended. Relearn at most once per second using the same
++    // startup estimate and unchanged per-frame deadline; retain High and all
++    // requested enhancement stages. Persistent overload still trips the normal
++    // watchdog rather than disabling synchronization or emitting stale frames.
++    int64_t now=mp_time_ns();
++    if(p->opts->deadline&&desired==0&&
++       now-p->last_budget_probe_ns>=1000000000LL) {
++        p->inference_seconds=cost=p->opts->quality==2?.015:.003;
++        p->last_budget_probe_ns=now;p->budget_retries++;
++        desired=(int)floor(delta/rate*.95/cost);
++    }
++    // GPU contention can move a measured cost across an integer boundary on
++    // every pair. At normal speed, keep cadence within a narrow Schmitt band;
++    // the per-frame deadline still prevents publishing a stale synthesis.
++    // Slow motion has many more output renders per pair: keep its conservative
++    // budget rather than retaining an extra synthesis near full GPU load.
++    if(rate>=.99&&rate<=1.01&&p->budget_synth>0&&desired<p->budget_synth&&
++       p->budget_synth*cost<=delta/rate*1.05)
++        desired=p->budget_synth;
++    p->budget_synth=desired;
++    if(p->budget_synth<0)p->budget_synth=0;
++    if(p->budget_synth>p->opts->multiplier-1)p->budget_synth=p->opts->multiplier-1;
++    int status=p->api.pair_v2?
++        p->api.pair_v2(p->session,p->previous->planes[0],p->previous->planes[1],p->previous->stride[0],image->planes[0],image->planes[1],image->stride[0],!p->dovi&&p->packed_current,p->error,sizeof(p->error)):
++        p->api.pair(p->session,p->previous->planes[0],p->previous->planes[1],p->previous->stride[0],image->planes[0],image->planes[1],image->stride[0],p->error,sizeof(p->error));
++    p->packed_current=status>=0;
++    if(status<0)bypass(f);
++    mp_filter_internal_mark_progress(f);
++}
++static bool command(struct mp_filter *f,struct mp_filter_command *cmd) {
++    struct priv *p=f->priv;
++    if(cmd->type!=MP_FILTER_COMMAND_GET_META)return false;
++    struct mp_tags *tags=talloc_zero(NULL,struct mp_tags);
++    char text[64];snprintf(text,sizeof(text),"%llu",(unsigned long long)p->generated);mp_tags_set_str(tags,"generated",text);
++    snprintf(text,sizeof(text),"%llu",(unsigned long long)p->pairs);mp_tags_set_str(tags,"pairs",text);
++    snprintf(text,sizeof(text),"%d",p->opts->multiplier);mp_tags_set_str(tags,"multiplier",text);
++    snprintf(text,sizeof(text),"%llu",(unsigned long long)p->dovi_frames);mp_tags_set_str(tags,"dovi-reconstructed",text);
++    snprintf(text,sizeof(text),"%llu",(unsigned long long)p->el_frames);mp_tags_set_str(tags,"dovi-el-reconstructed",text);
++    snprintf(text,sizeof(text),"%llu",(unsigned long long)p->hdr_frames);mp_tags_set_str(tags,"truehdr-preprocessed",text);
++    snprintf(text,sizeof(text),"%llu",(unsigned long long)p->late_skipped);mp_tags_set_str(tags,"late-skipped",text);
++    snprintf(text,sizeof(text),"%.6f",p->inference_seconds);mp_tags_set_str(tags,"inference-seconds",text);
++    snprintf(text,sizeof(text),"%.6f",p->allocation_seconds);mp_tags_set_str(tags,"allocation-seconds",text);
++    snprintf(text,sizeof(text),"%d",p->budget_synth);mp_tags_set_str(tags,"budget-synth",text);
++    snprintf(text,sizeof(text),"%d",p->delivery_multiplier);mp_tags_set_str(tags,"delivery-multiplier",text);
++    mp_tags_set_str(tags,"quality",p->opts->quality==2?"high":p->opts->quality==1?"medium":"low");
++    snprintf(text,sizeof(text),"%d",p->clock_status);mp_tags_set_str(tags,"clock-status",text);
++    snprintf(text,sizeof(text),"%llu",(unsigned long long)p->budget_skipped);mp_tags_set_str(tags,"budget-skipped",text);
++    snprintf(text,sizeof(text),"%llu",(unsigned long long)p->budget_retries);mp_tags_set_str(tags,"budget-retries",text);
++    mp_tags_set_str(tags,"color-path",p->prehdr?"TrueHDR source -> BT.2020 PQ -> VFG":p->dovi?"Dolby Vision RPU -> BT.2020 PQ -> VFG":"native");
++    mp_tags_set_str(tags,"active",p->session&&!p->failed?"yes":"no");mp_tags_set_str(tags,"error",p->error);
++    *(struct mp_tags**)cmd->res=tags;return true;
++}
++static const struct mp_filter_info info={.name="vfg",.priv_size=sizeof(struct priv),.process=process,.reset=reset,.destroy=destroy,.command=command};
++static struct mp_filter* create(struct mp_filter *parent,void *options) {
++    struct mp_filter *f=mp_filter_create(parent,&info);if(!f){talloc_free(options);return NULL;}
++    struct priv *p=f->priv;p->opts=talloc_steal(p,options);
++    HMODULE self=NULL;wchar_t path[32768]={0};
++    if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,(LPCWSTR)&create,&self)||!GetModuleFileNameW(self,path,32768))goto fail;
++    wchar_t *last=wcsrchr(path,L'\\');if(!last||last-path>32700)goto fail;wcscpy(last+1,L"winfuse-vfg.dll");
++    p->api.dll=GetModuleHandleW(path);if(!p->api.dll)p->api.dll=LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);if(!p->api.dll)goto fail;
++    p->api.create=(void*)GetProcAddress(p->api.dll,"winfuse_vfg_create");p->api.pair=(void*)GetProcAddress(p->api.dll,"winfuse_vfg_pair");
++    p->api.pair_v2=(void*)GetProcAddress(p->api.dll,"winfuse_vfg_pair_v2");
++    p->api.run=(void*)GetProcAddress(p->api.dll,"winfuse_vfg_run");p->api.destroy=(void*)GetProcAddress(p->api.dll,"winfuse_vfg_destroy");
++    p->api.run_at=(void*)GetProcAddress(p->api.dll,"winfuse_vfg_run_at_v1");
++    p->api.normalize_dovi=(void*)GetProcAddress(p->api.dll,"winfuse_vfg_normalize_dovi_v2");
++    p->api.truehdr=(void*)GetProcAddress(p->api.dll,"winfuse_vfg_truehdr_v1");
++    if(!p->api.create||!p->api.pair||!p->api.run||!p->api.destroy||!p->api.normalize_dovi)goto fail;
++    mp_filter_add_pin(f,MP_PIN_IN,"in");mp_filter_add_pin(f,MP_PIN_OUT,"out");return f;
++fail:MP_ERR(f,"VFG runtime unavailable\n");talloc_free(f);return NULL;
++}
++#define OPT_BASE_STRUCT struct opts
++static const m_option_t fields[]={ {"multiplier",OPT_INT(multiplier),M_RANGE(1,3)}, {"quality",OPT_CHOICE(quality,{"low",0},{"medium",1},{"high",2})}, {"truehdr",OPT_BOOL(truehdr)}, {"deadline",OPT_BOOL(deadline)}, {0} };
++const struct mp_user_filter_entry vf_vfg={.desc={.name="vfg",.description="NVIDIA VFX Video Frame Generation",.priv_size=sizeof(struct opts),.priv_defaults=&(const struct opts){.multiplier=2,.quality=0,.deadline=true},.options=fields},.create=create};
+--- a/video/out/d3d11/context.c
++++ b/video/out/d3d11/context.c
+@@ -26,6 +26,7 @@
+ #include "video/out/w32_common.h"
+ #include "context.h"
+ #include "ra_d3d11.h"
++#include "winfuse_glass.h"
+ 
+ #ifdef PL_HAVE_D3D11
+ #include <libplacebo/d3d11.h>
+@@ -116,6 +117,7 @@
+     struct m_config_cache *vo_opts_cache;
+ 
+     struct ra_tex *backbuffer;
++    struct wg_state *glass;
+     ID3D11Device *device;
+     IDXGISwapChain *swapchain;
+     struct pl_color_space swapchain_csp;
+@@ -289,6 +291,17 @@
+     QueryPerformanceCounter(&perf_count);
+     p->last_submit_qpc = perf_count.QuadPart;
+ 
++    // Both gpu and gpu-next arrive here after rendering and before Present.
++    // Release the temporary backbuffer reference before any later resize.
++    if (winfuse_glass_snapshot(NULL,NULL)) {
++        struct ra_tex *target=get_backbuffer(sw->ctx);
++        if(target) {
++            ra_d3d11_flush(sw->ctx->ra);
++            wg_present(&p->glass,sw->ctx,p->device,target,&p->swapchain_csp);
++            ra_d3d11_flush(sw->ctx->ra);
++            ra_tex_free(sw->ctx->ra,&target);
++        }
++    }
+     IDXGISwapChain_Present(p->swapchain, p->opts->sync_interval, 0);
+ }
+ 
+@@ -472,6 +485,7 @@
+ {
+     struct priv *p = ctx->priv;
+ 
++    if(ctx->ra)wg_destroy(ctx->ra,&p->glass);
+     if (p->swapchain)
+         IDXGISwapChain_SetFullscreenState(p->swapchain, FALSE, NULL);
+ 
+@@ -640,3 +654,9 @@
+     .init               = d3d11_init,
+     .uninit             = d3d11_uninit,
+ };
++
++void ra_d3d11_ctx_set_render_csp(struct ra_ctx *ctx,const struct pl_color_space *csp)
++{
++    struct priv *p=ctx->priv;
++    p->swapchain_csp=*csp;
++}
+--- a/video/out/d3d11/context.h
++++ b/video/out/d3d11/context.h
+@@ -13,3 +13,5 @@
+ struct pl_d3d11_swapchain_params;
+ void ra_d3d11_ctx_set_swapchain_params(struct ra_ctx *ra,
+                                        struct pl_d3d11_swapchain_params *params);
++
++void ra_d3d11_ctx_set_render_csp(struct ra_ctx *ctx,const struct pl_color_space *csp);
+--- /dev/null
++++ b/video/out/d3d11/winfuse_glass.h
+@@ -0,0 +1,129 @@
++#pragma once
++#include <math.h>
++#include <d3d11_1.h>
++#include "video/out/gpu/shader_cache.h"
++#include "video/out/gpu/utils.h"
++#include "video/out/gpu/winfuse_glass_api.h"
++struct wg_state {
++    struct gl_shader_cache *sc;
++    struct ra_tex *source;
++    ID3D11DeviceContext1 *context;
++    ID3DDeviceContextState *state;
++};
++static void wg_destroy(struct ra *ra,struct wg_state **slot) {
++    struct wg_state *p=*slot;if(!p)return;
++    ra_tex_free(ra,&p->source);gl_sc_destroy(p->sc);
++    SAFE_RELEASE(p->state);SAFE_RELEASE(p->context);talloc_free(p);*slot=NULL;
++}
++static struct wg_state *wg_create(struct ra_ctx *ctx,ID3D11Device *device) {
++    struct wg_state *p=talloc_zero(ctx,struct wg_state);ID3D11Device1 *device1=NULL;ID3D11DeviceContext *context=NULL;
++    HRESULT hr=ID3D11Device_QueryInterface(device,&IID_ID3D11Device1,(void**)&device1);
++    if(FAILED(hr))goto fail;
++    D3D_FEATURE_LEVEL level=ID3D11Device_GetFeatureLevel(device);
++    hr=ID3D11Device1_CreateDeviceContextState(device1,0,&level,1,D3D11_SDK_VERSION,&IID_ID3D11Device,NULL,&p->state);
++    if(FAILED(hr))goto fail;
++    ID3D11Device_GetImmediateContext(device,&context);
++    hr=ID3D11DeviceContext_QueryInterface(context,&IID_ID3D11DeviceContext1,(void**)&p->context);
++    if(FAILED(hr))goto fail;
++    p->sc=gl_sc_create(ctx->ra,ctx->global,ctx->log);
++    SAFE_RELEASE(context);SAFE_RELEASE(device1);return p;
++fail:
++    SAFE_RELEASE(context);SAFE_RELEASE(device1);wg_destroy(ctx->ra,&p);return NULL;
++}
++struct wg_vertex {float x,y,u,v;};
++static void wg_dispatch(struct wg_state *p,struct ra_tex *target,const struct mp_rect *clip) {
++    struct ra_renderpass_input vao[]={
++        {.name="position",.type=RA_VARTYPE_FLOAT,.dim_v=2,.dim_m=1,.offset=0},
++        {.name="texcoord0",.type=RA_VARTYPE_FLOAT,.dim_v=2,.dim_m=1,.offset=sizeof(float)*2}
++    };
++    struct gl_transform transform;gl_transform_ortho_fbo(&transform,&(struct ra_fbo){.tex=target});
++    struct wg_vertex vertices[6];int order[]={0,1,2,2,1,3};
++    for(int i=0;i<6;i++) {
++        int n=order[i];float x=(n/2)?clip->x1:clip->x0,y=(n%2)?clip->y1:clip->y0;
++        gl_transform_vec(transform,&x,&y);vertices[i]=(struct wg_vertex){x,y,n/2,n%2};
++    }
++    gl_sc_dispatch_draw(p->sc,target,false,vao,2,sizeof(struct wg_vertex),vertices,6);
++}
++#define GLSL(...) gl_sc_add(p->sc, #__VA_ARGS__ "\n");
++#define GLSLF(...) gl_sc_addf(p->sc, __VA_ARGS__);
++static void wg_draw(struct wg_state *p,struct ra_tex *target,const struct pl_color_space *csp,struct winfuse_glass_region *regions,int count) {
++    int vw=target->params.w,vh=target->params.h;
++    for (int i=0;i<count;i++) {
++        struct winfuse_glass_region r=regions[i];
++        struct mp_rect clip={floorf(r.x),floorf(r.y),ceilf(r.x+r.width),ceilf(r.y+r.height)};
++        clip.x0=MPMAX(clip.x0,0);clip.y0=MPMAX(clip.y0,0);
++        clip.x1=MPMIN(clip.x1,vw);clip.y1=MPMIN(clip.y1,vh);
++        if (mp_rect_w(clip)<=0 || mp_rect_h(clip)<=0) continue;
++        gl_sc_uniform_texture(p->sc,"texture0",p->source);
++        gl_sc_uniform_dynamic(p->sc);
++        gl_sc_uniform_vec2(p->sc,"wg_clip_pos",(float[]){clip.x0,clip.y0});
++        gl_sc_uniform_vec2(p->sc,"wg_clip_size",(float[]){mp_rect_w(clip),mp_rect_h(clip)});
++        gl_sc_uniform_vec2(p->sc,"wg_video_pos",(float[]){0,0});
++        gl_sc_uniform_vec2(p->sc,"wg_video_size",(float[]){vw,vh});
++        gl_sc_uniform_vec2(p->sc,"wg_center",(float[]){r.x+r.width*.5f,r.y+r.height*.5f});
++        gl_sc_uniform_vec2(p->sc,"wg_half",(float[]){r.width*.5f,r.height*.5f});
++        gl_sc_uniform_f(p->sc,"wg_radius",r.radius);
++        gl_sc_uniform_f(p->sc,"wg_contact_width",r.contact_width);
++        gl_sc_uniform_f(p->sc,"wg_depth",r.displacement);
++        gl_sc_uniform_f(p->sc,"wg_dispersion",r.dispersion);
++        gl_sc_uniform_f(p->sc,"wg_blur",r.blur);
++        gl_sc_uniform_f(p->sc,"wg_readability",r.readability);
++        gl_sc_uniform_f(p->sc,"wg_hdr",csp->transfer==PL_COLOR_TRC_PQ?1:0);
++        GLSL(vec2 wg_pos=wg_clip_pos+texcoord0*wg_clip_size;)
++        GLSL(vec2 wg_uv=(wg_pos-wg_video_pos)/wg_video_size;)
++        GLSL(vec4 wg_original=texture(texture0,wg_uv);)
++        GLSL(vec2 wg_local=wg_pos-wg_center;)
++        GLSL(vec2 wg_q=abs(wg_local)-(wg_half-vec2(wg_radius));)
++        GLSL(vec2 wg_outer=max(wg_q,vec2(0.0));)
++        GLSL(float wg_distance=length(wg_outer)+min(max(wg_q.x,wg_q.y),0.0)-wg_radius;)
++        GLSL(vec2 wg_normal=dot(wg_outer,wg_outer)>0.001?normalize(wg_outer)*sign(wg_local):(wg_q.x>wg_q.y?vec2(sign(wg_local.x),0.0):vec2(0.0,sign(wg_local.y)));)
++        GLSL(float wg_shoulder=wg_contact_width>0.0?min(wg_contact_width,min(wg_half.x,wg_half.y)):clamp(wg_radius*.48,min(3.0,min(wg_half.x,wg_half.y)*.52),min(wg_half.x,wg_half.y)*.52);)
++        GLSL(float wg_bend=1.0-smoothstep(0.0,max(wg_shoulder,.001),-wg_distance);)
++        GLSL(vec2 wg_direction=-wg_normal*wg_bend*(116.0/255.0)/wg_video_size;)
++        GLSL(vec2 wg_warp=wg_uv+wg_direction*wg_depth;)
++        GLSL(vec2 wg_step=vec2(wg_blur)/wg_video_size;)
++        GLSL(vec3 wg_center_sample=texture(texture0,wg_warp).rgb;)
++        GLSL(vec3 wg_soft=wg_center_sample*.25;)
++        GLSL(wg_soft+=(texture(texture0,wg_warp+vec2(wg_step.x,0.0)).rgb+texture(texture0,wg_warp-vec2(wg_step.x,0.0)).rgb+texture(texture0,wg_warp+vec2(0.0,wg_step.y)).rgb+texture(texture0,wg_warp-vec2(0.0,wg_step.y)).rgb)*.125;)
++        GLSL(wg_soft+=(texture(texture0,wg_warp+wg_step).rgb+texture(texture0,wg_warp-wg_step).rgb+texture(texture0,wg_warp+vec2(wg_step.x,-wg_step.y)).rgb+texture(texture0,wg_warp+vec2(-wg_step.x,wg_step.y)).rgb)*.0625;)
++        GLSL(vec3 wg_spectrum=vec3(0.0);)
++        const float spectrum[7][3]={{1,0,0},{1,.2f,0},{1,1,0},{.2f,1,0},{0,1,.6f},{0,.3f,1},{.65f,0,1}};
++        const float offsets[7]={-.657483f,-.446673f,-.259131f,0,.364603f,.762932f,1.342517f};
++        for (int j=0;j<7;j++) GLSLF("wg_spectrum+=texture(texture0,wg_warp+wg_direction*wg_dispersion*%.7f).rgb*vec3(%.8f,%.8f,%.8f);\n",offsets[j],spectrum[j][0]/3.85f,spectrum[j][1]/3.5f,spectrum[j][2]/2.6f);
++        GLSL(vec3 wg_refracted=clamp(wg_soft+wg_spectrum-wg_center_sample,0.0,1.0);)
++        GLSL(float wg_coverage=1.0-smoothstep(-.5,.5,wg_distance);)
++        GLSL(vec3 wg_material=mix(wg_original.rgb,wg_refracted,.70);)
++        // Bright HDR content needs local luminance adaptation for SDR glyphs.
++        // Preserve live image detail and hue; do not paint a fixed dark plate.
++        GLSL(if(wg_readability>0.0){)
++        GLSL(  vec3 wg_nits;)
++        GLSL(  if(wg_hdr>.5){vec3 a=pow(max(wg_material,vec3(0.0)),vec3(1.0/78.84375));wg_nits=10000.0*pow(max(a-vec3(.8359375),vec3(0.0))/max(vec3(18.8515625)-18.6875*a,vec3(.000001)),vec3(1.0/.1593017578125));})
++        GLSL(  else{wg_nits=pow(max(wg_material,vec3(0.0)),vec3(2.2))*80.0;})
++        GLSL(  float wg_luma=dot(wg_nits,vec3(.2627,.6780,.0593));)
++        GLSL(  float wg_ceiling=mix(60.0,20.0,clamp(wg_readability,0.0,1.0));)
++        GLSL(  wg_nits*=wg_ceiling/(wg_ceiling+wg_luma);)
++        GLSL(  if(wg_hdr>.5){vec3 a=pow(max(wg_nits,vec3(0.0))/10000.0,vec3(.1593017578125));wg_material=pow((vec3(.8359375)+18.8515625*a)/(vec3(1.0)+18.6875*a),vec3(78.84375));})
++        GLSL(  else{wg_material=pow(max(wg_nits,vec3(0.0))/80.0,vec3(1.0/2.2));})
++        GLSL(})
++        GLSL(color=vec4(mix(wg_original.rgb,wg_material,wg_coverage),wg_original.a);)
++        wg_dispatch(p,target,&clip);
++        InterlockedIncrement64(&winfuse_glass_draws);
++    }
++    InterlockedIncrement64(&winfuse_glass_passes);
++}
++
++#undef GLSL
++#undef GLSLF
++static void wg_present(struct wg_state **slot,struct ra_ctx *ctx,ID3D11Device *device,struct ra_tex *target,const struct pl_color_space *csp) {
++    struct winfuse_glass_region regions[WINFUSE_GLASS_MAX];int count=winfuse_glass_snapshot(regions,NULL);
++    if(!count||!target)return;
++    if(!*slot)*slot=wg_create(ctx,device);
++    struct wg_state *p=*slot;if(!p)return;
++    if(!ra_tex_resize(ctx->ra,ctx->log,&p->source,target->params.w,target->params.h,target->params.format))return;
++    ID3DDeviceContextState *previous=NULL;
++    ID3D11DeviceContext1_SwapDeviceContextState(p->context,p->state,&previous);
++    struct mp_rect full={0,0,target->params.w,target->params.h};
++    ctx->ra->fns->blit(ctx->ra,p->source,target,&full,&full);
++    wg_draw(p,target,csp,regions,count);
++    ID3D11DeviceContext1_SwapDeviceContextState(p->context,previous,NULL);SAFE_RELEASE(previous);
++}
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -43,6 +43,10 @@
+ #include "video/out/aspect.h"
+ #include "video/out/dither.h"
+ #include "video/out/vo.h"
++#include "config.h"
++#if HAVE_D3D11
++#include "video/out/d3d11/ra_d3d11.h"
++#endif
+ 
+ // must be sorted, and terminated with 0
+ int filter_sizes[] =
+@@ -195,6 +199,16 @@
+     int vao_len;
+ 
+     const struct ra_format *fbo_format;
++#if HAVE_D3D11
++    HMODULE winfuse_module;
++    void *winfuse_vsr;
++    void* (*winfuse_create)(ID3D11Device*);
++    ID3D11Resource* (*winfuse_run)(void*,ID3D11Resource*,int,int,int,int,int,int);
++    void (*winfuse_destroy)(void*);
++    struct ra_tex *winfuse_input,*winfuse_output;
++    ID3D11Resource *winfuse_result;
++    bool winfuse_failed;
++#endif
+     struct ra_tex *merge_tex[4];
+     struct ra_tex *scale_tex[4];
+     struct ra_tex *integer_tex[4];
+@@ -361,6 +375,7 @@
+ };
+ 
+ static const struct gl_video_opts gl_video_opts_def = {
++    .winfuse_vsr = 2,
+     .dither_algo = DITHER_FRUIT,
+     .dither_size = 6,
+     .temporal_dither_period = 1,
+@@ -516,6 +531,7 @@
+         {"sigmoid-center", OPT_FLOAT(sigmoid_center), M_RANGE(0.0, 1.0)},
+         {"sigmoid-slope", OPT_FLOAT(sigmoid_slope), M_RANGE(1.0, 20.0)},
+         {"fbo-format", OPT_STRING(fbo_format)},
++        {"winfuse-vsr", OPT_INT(winfuse_vsr), M_RANGE(0,2)},
+         {"dither-depth", OPT_CHOICE(dither_depth, {"no", -1}, {"auto", 0}),
+             M_RANGE(-1, 16)},
+         {"dither", OPT_CHOICE(dither_algo,
+@@ -651,6 +667,14 @@
+ 
+ static void uninit_rendering(struct gl_video *p)
+ {
++#if HAVE_D3D11
++    ra_tex_free(p->ra,&p->winfuse_input);
++    ra_tex_free(p->ra,&p->winfuse_output);
++    p->winfuse_result=NULL;
++    if(p->winfuse_vsr){p->winfuse_destroy(p->winfuse_vsr);p->winfuse_vsr=NULL;}
++    // The module remains loaded while native frame resources drain.
++    p->winfuse_failed=false;
++#endif
+     for (int n = 0; n < SCALER_COUNT; n++)
+         uninit_scaler(p, &p->scaler[n]);
+ 
+@@ -3199,6 +3223,65 @@
+ // The main rendering function, takes care of everything up to and including
+ // upscaling. p->image is rendered.
+ // flags: bit set of RENDER_FRAME_* flags
++static void pass_winfuse_vsr(struct gl_video *p)
++{
++#if HAVE_D3D11
++    if(!ra_is_d3d11(p->ra)||p->opts.winfuse_vsr==2||p->winfuse_failed)return;
++    int w=p->texture_w,h=p->texture_h;
++    if(p->opts.winfuse_vsr==0&&(MPMAX(w,h)>=3840||MPMIN(w,h)>=2160))return;
++    double scales[2];get_scale_factors(p,false,scales);
++    double scale=MPMIN(2,MPMIN(scales[0],scales[1]));
++    scale=MPMIN(scale,MPMIN(3840.0/w,2160.0/h));
++    scale=MPCLAMP(scale,1,2);
++    int ow=lround(w*scale),oh=lround(h*scale);
++    if(!p->winfuse_module){
++        HMODULE self=NULL;wchar_t path[32768]={0};
++        if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,(LPCWSTR)&pass_winfuse_vsr,&self)||!GetModuleFileNameW(self,path,32768))goto fail;
++        wchar_t *last=wcsrchr(path,L'\\');if(!last||last-path>32700)goto fail;
++        wcscpy(last+1,L"winfuse-rtx.dll");
++        p->winfuse_module=GetModuleHandleW(path);
++        if(!p->winfuse_module)p->winfuse_module=LoadLibraryExW(path,NULL,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
++        if(!p->winfuse_module)goto fail;
++        p->winfuse_create=(void*)GetProcAddress(p->winfuse_module,"WinfuseD3D11VsrCreate");
++        p->winfuse_run=(void*)GetProcAddress(p->winfuse_module,"WinfuseD3D11VsrRun");
++        p->winfuse_destroy=(void*)GetProcAddress(p->winfuse_module,"WinfuseD3D11VsrDestroy");
++        if(!p->winfuse_create||!p->winfuse_run||!p->winfuse_destroy)goto fail;
++    }
++    if(!p->winfuse_create||!p->winfuse_run||!p->winfuse_destroy)goto fail;
++    if(!p->winfuse_vsr){
++        ID3D11Device *device=ra_d3d11_get_device(p->ra);
++        if(!device)goto fail;
++        p->winfuse_vsr=p->winfuse_create(device);ID3D11Device_Release(device);
++        if(!p->winfuse_vsr)goto fail;
++        MP_INFO(p,"Winfuse RTX SDK D3D11 VSR connected, quality=1\n");
++    }
++    const struct ra_format *format=ra_find_named_format(p->ra,p->image_params.repr.bits.color_depth>8?"rgb10_a2":"rgba8");
++    if(!format)goto fail;
++    const struct ra_format *saved=p->fbo_format;p->fbo_format=format;
++    finish_pass_tex(p,&p->winfuse_input,w,h);p->fbo_format=saved;
++    if(!p->winfuse_input)goto fail;
++    ID3D11Resource *input=ra_d3d11_get_raw_tex(p->ra,p->winfuse_input,NULL);
++    if(!input)goto fail;
++    int source_state=pl_color_space_is_hdr(&p->image_params.color)?1:p->image_params.color.transfer!=PL_COLOR_TRC_UNKNOWN?2:0;
++    ID3D11Resource *output=p->winfuse_run(p->winfuse_vsr,input,w,h,ow,oh,1,source_state);
++    ID3D11Resource_Release(input);
++    if(!output){pass_read_tex(p,p->winfuse_input);goto fail;}
++    if(output!=p->winfuse_result){
++        ra_tex_free(p->ra,&p->winfuse_output);
++        p->winfuse_output=ra_d3d11_wrap_tex(p->ra,output);
++        p->winfuse_result=p->winfuse_output?output:NULL;
++    }
++    if(!p->winfuse_output){pass_read_tex(p,p->winfuse_input);goto fail;}
++    pass_read_tex(p,p->winfuse_output);
++    p->texture_w=ow;p->texture_h=oh;
++    struct gl_transform resize={.m={{(float)ow/w,0},{0,(float)oh/h}}};
++    gl_transform_trans(resize,&p->texture_offset);
++    return;
++fail:
++    p->winfuse_failed=true;MP_ERR(p,"Winfuse D3D11 VSR failed; ordinary rendering retained\n");
++#endif
++}
++
+ static bool pass_render_frame(struct gl_video *p, struct mp_image *mpi,
+                               uint64_t id, int flags)
+ {
+@@ -3247,6 +3330,8 @@
+         pass_describe(p, "blend subs video");
+     }
+     pass_opt_hook_point(p, "MAIN", &p->texture_offset);
++
++    if(!(flags&RENDER_FRAME_LIGHT_CAPTURE))pass_winfuse_vsr(p);
+ 
+     pass_scale_main(p);
+ 
+@@ -3726,6 +3811,21 @@
+         gl_video_resize(p, &src, &dst, &osd);
+     }
+ 
++    if (args->maximum_dimension > 0 &&
++        MPMAX(p->osd_rect.w, p->osd_rect.h) > args->maximum_dimension) {
++        double scale = args->maximum_dimension /
++                       (double) MPMAX(p->osd_rect.w, p->osd_rect.h);
++        struct mp_rect src = p->src_rect, dst = p->dst_rect;
++        struct mp_osd_res osd = p->osd_rect;
++        dst.x0 = lrint(dst.x0 * scale); dst.x1 = lrint(dst.x1 * scale);
++        dst.y0 = lrint(dst.y0 * scale); dst.y1 = lrint(dst.y1 * scale);
++        osd.w = MPMAX(1, lrint(osd.w * scale));
++        osd.h = MPMAX(1, lrint(osd.h * scale));
++        osd.ml = lrint(osd.ml * scale); osd.mr = lrint(osd.mr * scale);
++        osd.mt = lrint(osd.mt * scale); osd.mb = lrint(osd.mb * scale);
++        gl_video_resize(p, &src, &dst, &osd);
++    }
++
+     gl_video_reset_surfaces(p);
+ 
+     struct ra_tex_params params = {
+@@ -3753,7 +3853,7 @@
+     if (!target)
+         goto done;
+ 
+-    int flags = 0;
++    int flags = args->maximum_dimension>0?RENDER_FRAME_LIGHT_CAPTURE:0;
+     if (args->subs)
+         flags |= RENDER_FRAME_SUBS;
+     if (args->osd)
+--- a/video/out/gpu/video.h
++++ b/video/out/gpu/video.h
+@@ -132,6 +132,7 @@
+ 
+ struct gl_video_opts {
+     int dumb_mode;
++    int winfuse_vsr;
+     struct scaler_config scaler[4];
+     float gamma;
+     bool gamma_auto;
+@@ -187,6 +188,7 @@
+ struct voctrl_screenshot;
+ 
+ enum {
++    RENDER_FRAME_LIGHT_CAPTURE = 1 << 4,
+     RENDER_FRAME_SUBS = 1 << 0,
+     RENDER_FRAME_OSD = 1 << 1,
+     RENDER_FRAME_VF_SUBS = 1 << 2,
+--- /dev/null
++++ b/video/out/gpu/winfuse_glass_api.h
+@@ -0,0 +1,54 @@
++#ifndef WINFUSE_GLASS_API_H
++#define WINFUSE_GLASS_API_H
++#include <windows.h>
++#include <stdint.h>
++#define WINFUSE_GLASS_MAX 48
++struct winfuse_glass_region {
++    float x, y, width, height, radius, displacement, dispersion, blur, readability, contact_width;
++};
++static SRWLOCK winfuse_glass_lock = SRWLOCK_INIT;
++static struct winfuse_glass_region winfuse_glass_regions[WINFUSE_GLASS_MAX];
++static int winfuse_glass_count;
++static uint64_t winfuse_glass_revision;
++static volatile LONG64 winfuse_glass_passes, winfuse_glass_draws;
++__declspec(dllexport) int WinfuseGlassSetRegionsV2(const struct winfuse_glass_region *regions, int count, int stride)
++{
++    if (count < 0 || count > WINFUSE_GLASS_MAX || stride != sizeof(*regions) || (count && !regions)) return 0;
++    for (int i=0; i<count; i++) {
++        const float *v=(const float*)&regions[i];
++        for (int j=0;j<10;j++) if (!isfinite(v[j])) return 0;
++        if (regions[i].width<=0 || regions[i].height<=0 || regions[i].radius<0 || regions[i].blur<0 || regions[i].contact_width<0) return 0;
++    }
++    AcquireSRWLockExclusive(&winfuse_glass_lock);
++    if (count != winfuse_glass_count || (count && memcmp(regions,winfuse_glass_regions,count*sizeof(*regions)))) {
++        if (count) memcpy(winfuse_glass_regions,regions,count*sizeof(*regions));
++        winfuse_glass_count=count;winfuse_glass_revision++;
++    }
++    ReleaseSRWLockExclusive(&winfuse_glass_lock);return 1;
++}
++// Keep the original nine-float ABI for older installed application builds.
++struct winfuse_glass_region_v1 {float x,y,width,height,radius,displacement,dispersion,blur,readability;};
++__declspec(dllexport) int WinfuseGlassSetRegions(const struct winfuse_glass_region_v1 *regions,int count,int stride)
++{
++    if(count<0 || count>WINFUSE_GLASS_MAX || stride!=sizeof(*regions) || (count && !regions))return 0;
++    struct winfuse_glass_region next[WINFUSE_GLASS_MAX]={0};
++    for(int i=0;i<count;i++)memcpy(&next[i],&regions[i],sizeof(*regions));
++    return WinfuseGlassSetRegionsV2(next,count,sizeof(*next));
++}
++static int winfuse_glass_snapshot(struct winfuse_glass_region *regions, uint64_t *revision)
++{
++    AcquireSRWLockShared(&winfuse_glass_lock);
++    int count=winfuse_glass_count;
++    if (regions && count) memcpy(regions,winfuse_glass_regions,count*sizeof(*regions));
++    if (revision) *revision=winfuse_glass_revision;
++    ReleaseSRWLockShared(&winfuse_glass_lock);return count;
++}
++struct winfuse_glass_stats {unsigned size,count;uint64_t revision,passes,draws;};
++__declspec(dllexport) int WinfuseGlassGetStats(struct winfuse_glass_stats *stats)
++{
++    if (!stats || stats->size != sizeof(*stats)) return 0;
++    stats->count=winfuse_glass_snapshot(NULL,&stats->revision);
++    stats->passes=InterlockedCompareExchange64(&winfuse_glass_passes,0,0);
++    stats->draws=InterlockedCompareExchange64(&winfuse_glass_draws,0,0);return 1;
++}
++#endif
+--- a/video/out/hwdec/hwdec_cuda.c
++++ b/video/out/hwdec/hwdec_cuda.c
+@@ -58,6 +58,9 @@
+ #define CHECK_CU(x) check_cu(hw, (x), #x)
+ 
+ static const struct cuda_interop_fn *interop_fns[] = {
++#if HAVE_D3D11
++    &cuda_d3d11_fn,
++#endif
+ #if HAVE_GL
+     &cuda_gl_fn,
+ #endif
+@@ -107,7 +110,7 @@
+ 
+     if (!p->ext_init || !p->ext_uninit) {
+         MP_MSG(hw, level,
+-               "CUDA hwdec only works with OpenGL or Vulkan backends.\n");
++               "CUDA hwdec requires a compatible graphics interop backend.\n");
+         return -1;
+     }
+ 
+@@ -239,10 +242,13 @@
+     if (ret < 0)
+         return ret;
+ 
++    if(p_owner->ext_wait_all&&!p_owner->ext_wait_all(mapper)){ret=-1;goto error;}
+     for (int n = 0; n < p->layout.num_planes; n++) {
+-        if (p_owner->ext_wait) {
+-            if (!p_owner->ext_wait(mapper, n))
++        if (!p_owner->ext_wait_all && p_owner->ext_wait) {
++            if (!p_owner->ext_wait(mapper, n)) {
++                ret=-1;
+                 goto error;
++            }
+         }
+ 
+         CUDA_MEMCPY2D cpy = {
+@@ -261,17 +267,21 @@
+         if (ret < 0)
+             goto error;
+ 
+-        if (p_owner->ext_signal) {
+-            if (!p_owner->ext_signal(mapper, n))
++        if (!p_owner->ext_signal_all && p_owner->ext_signal) {
++            if (!p_owner->ext_signal(mapper, n)) {
++                ret=-1;
+                 goto error;
++            }
+         }
+     }
++    if(p_owner->ext_signal_all&&!p_owner->ext_signal_all(mapper)){ret=-1;goto error;}
+     if (p_owner->do_full_sync)
+         CHECK_CU(cu->cuStreamSynchronize(0));
+ 
+     // fall through
+  error:
+ 
++    if(ret<0&&p_owner->ext_abort)p_owner->ext_abort(mapper);
+     // Regardless of success or failure, we no longer need the source image,
+     // because this hwdec makes an explicit memcpy into the mapper textures
+     mp_image_unrefp(&mapper->src);
+--- a/video/out/hwdec/hwdec_cuda.h
++++ b/video/out/hwdec/hwdec_cuda.h
+@@ -46,6 +46,9 @@
+     // These are only necessary if the gpu api requires synchronisation
+     bool (*ext_wait)(const struct ra_hwdec_mapper *mapper, int n);
+     bool (*ext_signal)(const struct ra_hwdec_mapper *mapper, int n);
++    bool (*ext_wait_all)(const struct ra_hwdec_mapper *mapper);
++    bool (*ext_signal_all)(const struct ra_hwdec_mapper *mapper);
++    void (*ext_abort)(const struct ra_hwdec_mapper *mapper);
+ };
+ 
+ struct cuda_mapper_priv {
+@@ -65,5 +68,6 @@
+ extern struct cuda_interop_fn cuda_gl_fn;
+ 
+ extern struct cuda_interop_fn cuda_vk_fn;
++extern struct cuda_interop_fn cuda_d3d11_fn;
+ 
+ int check_cu(const struct ra_hwdec *hw, CUresult err, const char *func);
+--- /dev/null
++++ b/video/out/hwdec/hwdec_cuda_d3d11.c
+@@ -0,0 +1,104 @@
++/* Winfuse CUDA -> D3D11 plane interop, LGPL-2.1-or-later. */
++#include "hwdec_cuda.h"
++#include "video/out/d3d11/ra_d3d11.h"
++
++#define CHECK_M(x) check_cu(mapper->owner, (x), #x)
++#define CHECK_H(x) check_cu(hw, (x), #x)
++
++struct ext_d3d11 {
++    CUgraphicsResource resource;
++    bool mapped;
++};
++
++static bool ext_init(struct ra_hwdec_mapper *mapper,
++                     const struct ra_format *format, int n)
++{
++    struct cuda_hw_priv *owner=mapper->owner->priv;
++    struct cuda_mapper_priv *p=mapper->priv;
++    struct ext_d3d11 *e=talloc_zero(p,struct ext_d3d11);
++    p->ext[n]=e;
++    struct ra_tex_params params={
++        .dimensions=2,.w=mp_image_plane_w(&p->layout,n),
++        .h=mp_image_plane_h(&p->layout,n),.d=1,
++        .format=format,.render_src=true,.src_linear=format->linear_filter,
++    };
++    mapper->tex[n]=ra_tex_create(mapper->ra,&params);
++    if(!mapper->tex[n])return false;
++    ID3D11Resource *raw=ra_d3d11_get_raw_tex(mapper->ra,mapper->tex[n],NULL);
++    if(!raw)return false;
++    int result=CHECK_M(owner->cu->cuGraphicsD3D11RegisterResource(&e->resource,raw,0));
++    ID3D11Resource_Release(raw);
++    return result>=0;
++}
++
++static bool ext_wait_all(const struct ra_hwdec_mapper *mapper)
++{
++    struct cuda_hw_priv *owner=mapper->owner->priv;
++    struct cuda_mapper_priv *p=mapper->priv;
++    CUgraphicsResource resources[4];
++    int count=p->layout.num_planes;
++    for(int n=0;n<count;n++)resources[n]=((struct ext_d3d11*)p->ext[n])->resource;
++    if(CHECK_M(owner->cu->cuGraphicsMapResources(count,resources,0))<0)return false;
++    for(int n=0;n<count;n++)((struct ext_d3d11*)p->ext[n])->mapped=true;
++    for(int n=0;n<count;n++)
++        if(CHECK_M(owner->cu->cuGraphicsSubResourceGetMappedArray(&p->cu_array[n],resources[n],0,0))<0)return false;
++    return true;
++}
++static bool ext_signal_all(const struct ra_hwdec_mapper *mapper)
++{
++    struct cuda_hw_priv *owner=mapper->owner->priv;
++    struct cuda_mapper_priv *p=mapper->priv;
++    CUgraphicsResource resources[4];int count=0;
++    for(int n=0;n<p->layout.num_planes;n++){
++        struct ext_d3d11 *e=p->ext[n];if(e&&e->mapped)resources[count++]=e->resource;
++    }
++    if(count&&CHECK_M(owner->cu->cuGraphicsUnmapResources(count,resources,0))<0)return false;
++    for(int n=0;n<p->layout.num_planes;n++){
++        struct ext_d3d11 *e=p->ext[n];if(e)e->mapped=false;p->cu_array[n]=NULL;
++    }
++    return true;
++}
++
++static void ext_uninit(const struct ra_hwdec_mapper *mapper,int n)
++{
++    struct cuda_hw_priv *owner=mapper->owner->priv;
++    struct cuda_mapper_priv *p=mapper->priv;
++    struct ext_d3d11 *e=p->ext[n];
++    if(!e)return;
++    if(e->mapped)CHECK_M(owner->cu->cuGraphicsUnmapResources(1,&e->resource,0));
++    if(e->resource)CHECK_M(owner->cu->cuGraphicsUnregisterResource(e->resource));
++    talloc_free(e);p->ext[n]=NULL;
++}
++
++static void ext_abort(const struct ra_hwdec_mapper *mapper)
++{
++    ext_signal_all(mapper);
++}
++
++static bool d3d11_check(const struct ra_hwdec *hw)
++{
++    return ra_is_d3d11(hw->ra_ctx->ra);
++}
++
++static bool d3d11_init(const struct ra_hwdec *hw)
++{
++    struct cuda_hw_priv *p=hw->priv;
++    ID3D11Device *device=ra_d3d11_get_device(hw->ra_ctx->ra);
++    if(!device)return false;
++    CUdevice cuda_device;
++    unsigned count=0;
++    int result=CHECK_H(p->cu->cuD3D11GetDevices(&count,&cuda_device,1,device,CU_D3D11_DEVICE_LIST_ALL));
++    ID3D11Device_Release(device);
++    if(result<0||count!=1)return false;
++    if(CHECK_H(p->cu->cuCtxCreate(&p->display_ctx,CU_CTX_SCHED_BLOCKING_SYNC,cuda_device))<0)return false;
++    p->decode_ctx=p->display_ctx;
++    // Map/unmap provides the graphics/CUDA ownership synchronization.
++    p->do_full_sync=false;
++    p->ext_init=ext_init;p->ext_uninit=ext_uninit;
++    p->ext_wait_all=ext_wait_all;p->ext_signal_all=ext_signal_all;
++    p->ext_abort=ext_abort;
++    MP_INFO(hw,"Winfuse CUDA/D3D11 GPU plane interop connected\n");
++    return true;
++}
++
++struct cuda_interop_fn cuda_d3d11_fn={.check=d3d11_check,.init=d3d11_init};
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -181,6 +181,7 @@
+ 
+ struct voctrl_screenshot {
+     bool scaled, subs, osd, high_bit_depth, native_csp;
++    int maximum_dimension;
+     struct mp_image *res;
+ };
+ 
+--- a/video/out/vo_gpu_next.c
++++ b/video/out/vo_gpu_next.c
+@@ -16,6 +16,10 @@
+  * You should have received a copy of the GNU Lesser General Public
+  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
+  */
++
++#ifdef _WIN32
++#include <windows.h>
++#endif
+ 
+ #include <sys/stat.h>
+ #include <time.h>
+@@ -59,6 +63,7 @@
+ #if HAVE_D3D11 && defined(PL_HAVE_D3D11)
+ #include <libplacebo/d3d11.h>
+ #include "video/out/d3d11/ra_d3d11.h"
++#include "video/out/d3d11/context.h"
+ #include "osdep/windows_utils.h"
+ #endif
+ 
+@@ -82,6 +87,10 @@
+ struct user_hook {
+     char *path;
+     const struct pl_hook *hook;
++#ifdef _WIN32
++    HMODULE module;
++    void (*destroy)(const struct pl_hook *);
++#endif
+ };
+ 
+ struct user_lut {
+@@ -1583,6 +1592,10 @@
+         return VO_FALSE;
+     }
+ 
++#if HAVE_D3D11 && defined(PL_HAVE_D3D11)
++    if(ra_is_d3d11(p->ra_ctx->ra))
++        ra_d3d11_ctx_set_render_csp(p->ra_ctx,&swframe.color_space);
++#endif
+     bool valid = false;
+     p->is_interpolated = false;
+ 
+@@ -1980,6 +1993,24 @@
+         };
+     }
+ 
++    // Bound UI readback on the GPU, before allocating and downloading an FBO.
++    // Preserve the video crop and letterboxing by scaling destination coordinates.
++    if (args->maximum_dimension > 0 && MPMAX(osd.w, osd.h) > args->maximum_dimension) {
++        double scale = args->maximum_dimension / (double) MPMAX(osd.w, osd.h);
++        dst.x0 = lrint(dst.x0 * scale); dst.x1 = lrint(dst.x1 * scale);
++        dst.y0 = lrint(dst.y0 * scale); dst.y1 = lrint(dst.y1 * scale);
++        osd.w = MPMAX(1, lrint(osd.w * scale));
++        osd.h = MPMAX(1, lrint(osd.h * scale));
++        osd.ml = lrint(osd.ml * scale); osd.mr = lrint(osd.mr * scale);
++        osd.mt = lrint(osd.mt * scale); osd.mb = lrint(osd.mb * scale);
++    }
++    if (args->maximum_dimension > 0) {
++        // Glass and ambient thumbnails need a tone-mapped preview, not a second
++        // pass through RTX enhancement hooks or expensive user shaders.
++        params.hooks = NULL; params.num_hooks = 0;
++        params.upscaler = params.downscaler = &pl_filter_bilinear;
++    }
++
+     // Create target FBO, try high bit depth first
+     int mpfmt;
+     for (int depth = args->high_bit_depth ? 16 : 8; depth; depth -= 8) {
+@@ -2030,6 +2061,9 @@
+     } else {
+         target.color = pl_color_space_srgb;
+     }
++    if (args->maximum_dimension > 0)
++        target.color = pl_color_space_srgb;
++
+ 
+     // sRGB reference display is pure 2.2 power function, see IEC 61966-2-1-1999.
+     // Round-trip back to sRGB if the source is also sRGB. In other cases, we
+@@ -2468,8 +2502,16 @@
+         pl_tex_destroy(p->gpu, &p->osd_state.entries[i].tex);
+     for (int i = 0; i < p->num_sub_tex; i++)
+         pl_tex_destroy(p->gpu, &p->sub_tex[i]);
+-    for (int i = 0; i < p->num_user_hooks; i++)
++    for (int i = 0; i < p->num_user_hooks; i++) {
++#ifdef _WIN32
++        if (p->user_hooks[i].module) {
++            p->user_hooks[i].destroy(p->user_hooks[i].hook);
++            FreeLibrary(p->user_hooks[i].module);
++            continue;
++        }
++#endif
+         pl_mpv_user_shader_destroy(&p->user_hooks[i].hook);
++    }
+ 
+     timer_pool_destroy(p->sw_upload_timer);
+ 
+@@ -2667,6 +2709,39 @@
+             return p->user_hooks[i].hook;
+     }
+ 
++#ifdef _WIN32
++    // Optional native hook, loaded only from an explicit absolute path supplied
++    // by the embedding application. Ordinary GLSL shader loading is unchanged.
++    const char *base = mp_basename(path);
++    bool amd_hook = strcmp(base, "winfuse-amf.dll") == 0;
++    if ((amd_hook || strcmp(base, "winfuse-rtx.dll") == 0) &&
++        (path[0] == '/' || path[0] == '\\' || (path[0] && path[1] == ':'))) {
++        int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
++        wchar_t *wide = talloc_array(NULL, wchar_t, len);
++        if (!len || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, len)) {
++            talloc_free(wide);
++            return NULL;
++        }
++        HMODULE module = LoadLibraryW(wide);
++        talloc_free(wide);
++        const struct pl_hook *(*create)(pl_gpu) = module ?
++            (void *) GetProcAddress(module, amd_hook ? "WinfuseAmfCreate" : "WinfuseRtxCreate") : NULL;
++        void (*destroy)(const struct pl_hook *) = module ?
++            (void *) GetProcAddress(module, amd_hook ? "WinfuseAmfDestroy" : "WinfuseRtxDestroy") : NULL;
++        const struct pl_hook *hook = create && destroy ? create(p->gpu) : NULL;
++        if (!hook) {
++            if (module) FreeLibrary(module);
++            MP_ERR(p, "Winfuse %s D3D11 hook unavailable\n", amd_hook ? "AMF" : "RTX");
++            return NULL;
++        }
++        MP_TARRAY_APPEND(p, p->user_hooks, p->num_user_hooks, (struct user_hook) {
++            .path = talloc_strdup(p, path), .hook = hook,
++            .module = module, .destroy = destroy,
++        });
++        MP_INFO(p, "Winfuse %s D3D11 RGB hook connected\n", amd_hook ? "AMF" : "RTX");
++        return hook;
++    }
++#endif
+     char *fname = mp_get_user_path(NULL, p->global, path);
+     bstr shader = stream_read_file(fname, p, p->global, 1000000000); // 1GB
+     talloc_free(fname);
+--- a/video/out/vulkan/context.c
++++ b/video/out/vulkan/context.c
+@@ -196,6 +196,13 @@
+      * of the ffmpeg Vulkan hwcontext and video decoding capability.
+      */
+     const char *opt_extensions[] = {
++        // Optional RTX Video SDK GPU interop extensions. Unsupported devices
++        // skip them; the native hook independently checks feature availability.
++        VK_NVX_BINARY_IMPORT_EXTENSION_NAME,
++        VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME,
++        VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
++        "VK_KHR_external_memory_win32",
++        "VK_KHR_external_semaphore_win32",
+ #if LIBAVUTIL_VERSION_INT < AV_VERSION_INT(60, 26, 0)
+         VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME,
+ #endif
