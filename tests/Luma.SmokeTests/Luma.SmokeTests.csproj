@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Luma.Infrastructure/Luma.Infrastructure.csproj" />
+    <Compile Include="../../src/Luma.App/UiStrings.cs" Link="UiStrings.cs" />
+    <Compile Include="../../src/Luma.App/UiPreferences.cs" Link="UiPreferences.cs" />
+    <Compile Include="../../src/Luma.App/WeakIdentityCache.cs" Link="WeakIdentityCache.cs" />
+    <Compile Include="../../src/Luma.App/HdrDisplayProfile.cs" Link="HdrDisplayProfile.cs" />
+    <EmbeddedResource Include="../../src/Luma.App/Strings/en.json" LogicalName="Winfuse.Strings.en.json" />
+    <None Include="../../src/Luma.App/NativeTools/Nfs/**/*" Link="NativeTools/Nfs/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

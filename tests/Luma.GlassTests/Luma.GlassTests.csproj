@@ -1,0 +1,23 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <WindowsPackageType>None</WindowsPackageType><WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier><PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="../../src/Luma.App/Assets/Shaders/GlassRefraction.cso" LogicalName="Winfuse.GlassRefraction.cso" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.3.9" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.InteractiveExperiences" Version="2.1.9" />
+    <PackageReference Include="Microsoft.Graphics.Win2D" Version="1.4.0" />
+    <Compile Include="../../src/Luma.App/ArtworkBlur.cs" Link="ArtworkBlur.cs" />
+    <Compile Include="../../src/Luma.App/GlassRefraction.cs" Link="GlassRefraction.cs" />
+    <Compile Include="../../src/Luma.App/GlassRenderWork.cs" Link="GlassRenderWork.cs" />
+    <Compile Include="../../src/Luma.App/GlassNormalMaps.cs" Link="GlassNormalMaps.cs" />
+    <Compile Include="../../src/Luma.App/GlassLensProfile.cs" Link="GlassLensProfile.cs" />
+    <Compile Include="../../src/Luma.App/GlassRimProfile.cs" Link="GlassRimProfile.cs" />
+    <Compile Include="../../src/Luma.App/GlassMaterialProfile.cs" Link="GlassMaterialProfile.cs" />
+    <Compile Include="../../src/Luma.App/NavigationLensMotion.cs" Link="NavigationLensMotion.cs" />
+    <Compile Include="../../src/Luma.App/NavigationDockGeometry.cs" Link="NavigationDockGeometry.cs" />
+  </ItemGroup>
+</Project>
