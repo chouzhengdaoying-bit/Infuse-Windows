@@ -1,0 +1,50 @@
+
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{343D6C94-3207-42A9-8C3B-8D131CD3FA0E}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Winfuse", "src\Luma.App\Luma.App.csproj", "{3A984E87-0418-4A2F-A4F3-E62601ECB0F7}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Luma.Core", "src\Luma.Core\Luma.Core.csproj", "{9C1EFDE3-17EA-482B-B4E7-0CEFE231793F}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Luma.Infrastructure", "src\Luma.Infrastructure\Luma.Infrastructure.csproj", "{DBAFEF3F-E0E8-48EB-A147-76E6ED20CEDB}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{D29C485D-21FC-456E-9A95-15E73AFEF046}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Luma.SmokeTests", "tests\Luma.SmokeTests\Luma.SmokeTests.csproj", "{12B4D8B6-69CD-4327-97B8-453C1C0B43CC}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{3A984E87-0418-4A2F-A4F3-E62601ECB0F7}.Debug|Any CPU.ActiveCfg = Debug|x64
+		{3A984E87-0418-4A2F-A4F3-E62601ECB0F7}.Debug|Any CPU.Build.0 = Debug|x64
+		{3A984E87-0418-4A2F-A4F3-E62601ECB0F7}.Release|Any CPU.ActiveCfg = Release|x64
+		{3A984E87-0418-4A2F-A4F3-E62601ECB0F7}.Release|Any CPU.Build.0 = Release|x64
+		{9C1EFDE3-17EA-482B-B4E7-0CEFE231793F}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{9C1EFDE3-17EA-482B-B4E7-0CEFE231793F}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{9C1EFDE3-17EA-482B-B4E7-0CEFE231793F}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{9C1EFDE3-17EA-482B-B4E7-0CEFE231793F}.Release|Any CPU.Build.0 = Release|Any CPU
+		{DBAFEF3F-E0E8-48EB-A147-76E6ED20CEDB}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{DBAFEF3F-E0E8-48EB-A147-76E6ED20CEDB}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{DBAFEF3F-E0E8-48EB-A147-76E6ED20CEDB}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{DBAFEF3F-E0E8-48EB-A147-76E6ED20CEDB}.Release|Any CPU.Build.0 = Release|Any CPU
+		{12B4D8B6-69CD-4327-97B8-453C1C0B43CC}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{12B4D8B6-69CD-4327-97B8-453C1C0B43CC}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{12B4D8B6-69CD-4327-97B8-453C1C0B43CC}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{12B4D8B6-69CD-4327-97B8-453C1C0B43CC}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{3A984E87-0418-4A2F-A4F3-E62601ECB0F7} = {343D6C94-3207-42A9-8C3B-8D131CD3FA0E}
+		{9C1EFDE3-17EA-482B-B4E7-0CEFE231793F} = {343D6C94-3207-42A9-8C3B-8D131CD3FA0E}
+		{DBAFEF3F-E0E8-48EB-A147-76E6ED20CEDB} = {343D6C94-3207-42A9-8C3B-8D131CD3FA0E}
+		{12B4D8B6-69CD-4327-97B8-453C1C0B43CC} = {D29C485D-21FC-456E-9A95-15E73AFEF046}
+	EndGlobalSection
+EndGlobal

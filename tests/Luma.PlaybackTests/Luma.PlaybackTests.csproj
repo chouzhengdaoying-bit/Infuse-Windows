@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Luma.Infrastructure/Luma.Infrastructure.csproj"/>
+    <Compile Include="../../src/Luma.App/PresentationClockAudit.cs" Link="PresentationClockAudit.cs"/>
+    <Compile Include="../../src/Luma.App/NativeVideoHost.cs" Link="NativeVideoHost.cs"/>
+    <Compile Include="../../src/Luma.App/WindowsNvidiaCapabilityDetector.cs" Link="WindowsNvidiaCapabilityDetector.cs"/>
+    <PackageReference Include="System.Management" Version="8.0.0"/>
+    <Content Include="../../src/Luma.App/NativeTools/mpv/*" Link="NativeTools/mpv/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest"/>
+    <Content Include="../../src/Luma.App/NativeTools/mpv/vfx/**/*" Link="NativeTools/mpv/vfx/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest"/>
+    <Content Include="../../src/Luma.App/NativeTools/MediaInfo/*" Link="NativeTools/MediaInfo/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest"/>
+  </ItemGroup>
+</Project>

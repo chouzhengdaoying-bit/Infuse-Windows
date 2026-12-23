@@ -1,0 +1,18 @@
+{
+  "repository": "https://github.com/sahlberg/libnfs",
+  "commit": "7613236464317bee2d9636f087f995148de4db27",
+  "highLevelApiVersion": 2,
+  "protocol": "NFSv4.0",
+  "compiler": "MinGW UCRT GCC 16.2.0",
+  "cmake": "4.1.2",
+  "buildOptions": {
+    "NFS4_2": false,
+    "TLS": false,
+    "MULTITHREADING": false,
+    "staticLibgcc": true
+  },
+  "runtimeSha256": {
+    "libnfs.dll": "266ed003c2fcc8414e965a096f0d47fc410d9ff5d93ac82ece8a98efee6dbce9"
+  },
+  "sourceSha256": "e09f1348704c510dbaec1d57e17106b0599578f7dec46ed04283eb277c3a39f0"
+}
